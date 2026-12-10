@@ -1,0 +1,163 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+  <meta charset="utf-8">
+  <title>Case review</title>
+  <style>
+    body { margin: 0; font: 15px/1.45 "Segoe UI", sans-serif; color: #1c1917; background: #f6f1e7; }
+    main { padding: 16px 18px 24px; }
+    h1 { font-size: 20px; margin: 0 0 4px; }
+    h2 { font-size: 13px; letter-spacing: 0.04em; text-transform: uppercase; margin: 18px 0 6px; }
+    p { margin: 0 0 8px; }
+    ol, ul { margin: 0; padding-left: 18px; }
+    li { margin: 3px 0; }
+    .muted { color: #57534e; }
+    .bad { color: #9a3412; font-weight: 600; }
+    form { display: flex; gap: 8px; align-items: center; margin-top: 8px; }
+    input { font: inherit; padding: 6px 8px; border: 1px solid #d6d3d1; background: #fff; }
+    button { font: inherit; padding: 6px 12px; border: 0; background: #9a3412; color: #fff; cursor: pointer; }
+  </style>
+</head>
+<body>
+<main>
+  <h1 id="title">Case review</h1>
+  <p id="summary" class="muted">Đang chờ host gửi kết quả.</p>
+  <h2>Kết luận</h2>
+  <p id="assessment"></p>
+  <h2>Hoàn tiền</h2>
+  <p id="refund"></p>
+  <ul id="lines"></ul>
+  <h2>Trách nhiệm</h2>
+  <ul id="parties"></ul>
+  <h2>Xung đột nguồn</h2>
+  <ul id="conflicts"></ul>
+  <h2>Timeline</h2>
+  <ol id="timeline"></ol>
+  <h2>Evidence</h2>
+  <ul id="evidence"></ul>
+  <form id="flag-form">
+    <label>Reason <input id="reason" value="NEEDS_MANUAL_REVIEW" autocomplete="off"></label>
+    <button type="submit">Đánh dấu</button>
+  </form>
+  <p id="flag-status" class="muted"></p>
+</main>
+<script>
+const pending = new Map();
+let nextId = 1;
+let caseId = "";
+
+function rpc(method, params) {
+  const id = nextId++;
+  return new Promise((resolve, reject) => {
+    pending.set(id, { resolve, reject });
+    window.parent.postMessage({ jsonrpc: "2.0", id, method, params }, "*");
+  });
+}
+
+function notify(method, params) {
+  window.parent.postMessage({ jsonrpc: "2.0", method, params }, "*");
+}
+
+function clear(node) {
+  while (node.firstChild) node.removeChild(node.firstChild);
+}
+
+function addItem(list, text, bad) {
+  const item = document.createElement("li");
+  item.textContent = text;
+  if (bad) item.className = "bad";
+  list.appendChild(item);
+}
+
+function resize() {
+  notify("ui/notifications/size-changed", {
+    width: document.documentElement.scrollWidth,
+    height: document.documentElement.scrollHeight
+  });
+}
+
+function render(data) {
+  data = data || {};
+  caseId = data.case_id || "";
+  document.getElementById("title").textContent = caseId || "Case review";
+  document.getElementById("summary").textContent = data.summary || "";
+  const assessment = data.assessment || {};
+  document.getElementById("assessment").textContent =
+    (assessment.primary_issue || "—") + " · " + (assessment.case_status || "—")
+    + " · confidence " + (assessment.confidence ?? "—");
+  const refund = data.refund || {};
+  document.getElementById("refund").textContent =
+    (refund.recommended_refund_brl ?? 0) + " " + (refund.currency || "BRL");
+  const lines = document.getElementById("lines");
+  clear(lines);
+  (data.refund_lines || []).forEach((line) => {
+    addItem(lines, (line.reason_code || "") + " · " + line.amount_brl + " · " + (line.entity_id || ""));
+  });
+  const parties = document.getElementById("parties");
+  clear(parties);
+  (data.responsible_parties || []).forEach((party) => {
+    addItem(parties, (party.party_type || "") + (party.party_id ? " · " + party.party_id : ""));
+  });
+  const conflicts = document.getElementById("conflicts");
+  clear(conflicts);
+  const conflictRows = data.data_conflicts || [];
+  if (!conflictRows.length) addItem(conflicts, "Không có");
+  conflictRows.forEach((row) => {
+    addItem(conflicts, (row.field || "") + " · chọn " + (row.selected_source || ""));
+  });
+  const timeline = document.getElementById("timeline");
+  clear(timeline);
+  (data.timeline || []).forEach((event) => {
+    addItem(timeline, (event.occurred_at || "") + " · " + (event.actor || "")
+      + " · " + (event.event_type || "") + (event.decision_code ? " · " + event.decision_code : ""));
+  });
+  const evidence = document.getElementById("evidence");
+  clear(evidence);
+  (data.evidence_refs || []).forEach((ref) => {
+    const linked = ref.link && ref.link !== "không liên kết";
+    addItem(evidence, ref.evidence_ref + " · " + (linked ? ref.link : "không liên kết"), !linked);
+  });
+  resize();
+}
+
+window.addEventListener("message", (event) => {
+  if (event.source !== window.parent) return;
+  const msg = event.data;
+  if (!msg || msg.jsonrpc !== "2.0") return;
+  if (msg.id != null && pending.has(msg.id)) {
+    const waiter = pending.get(msg.id);
+    pending.delete(msg.id);
+    if (msg.error) waiter.reject(msg.error);
+    else waiter.resolve(msg.result);
+    return;
+  }
+  if (msg.method === "ui/notifications/tool-result") {
+    const params = msg.params || {};
+    render(params.structuredContent || params);
+  }
+});
+
+document.getElementById("flag-form").addEventListener("submit", (event) => {
+  event.preventDefault();
+  const reason = document.getElementById("reason").value.trim();
+  const status = document.getElementById("flag-status");
+  if (!caseId) {
+    status.textContent = "Chưa có case để đánh dấu.";
+    return;
+  }
+  rpc("tools/call", { name: "flag_case", arguments: { case_id: caseId, reason_code: reason } })
+    .then((result) => {
+      const data = (result && (result.structuredContent || result.structured_content)) || result || {};
+      status.textContent = data.summary || "Đã gửi flag.";
+      resize();
+    })
+    .catch(() => {
+      status.textContent = "Host từ chối flag.";
+    });
+});
+
+rpc("ui/initialize", { protocolVersion: "2026-01-26", appCapabilities: { tools: { listChanged: false } } })
+  .then(() => notify("ui/notifications/initialized", {}));
+</script>
+</body>
+</html>

@@ -1,0 +1,169 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+  <meta charset="utf-8">
+  <title>AG-UI điều tra</title>
+  <style>
+    body { margin: 0; font: 15px/1.45 "Segoe UI", sans-serif; color: #1c1917; background: #f6f1e7; }
+    header { padding: 12px 16px; background: #1c1917; color: #fafaf9; display: flex; gap: 8px; align-items: center; }
+    header input, header button, form input, form button { font: inherit; }
+    header button, form button { background: #9a3412; color: #fff; border: 0; padding: 6px 12px; cursor: pointer; }
+    header input, form input { padding: 6px 8px; border: 1px solid #d6d3d1; }
+    main { display: grid; grid-template-columns: 1.2fr 0.8fr; gap: 12px; padding: 12px; }
+    section { background: #fff; border: 1px solid #e7e5e4; padding: 12px; min-height: 240px; }
+    h2 { margin: 0 0 8px; font-size: 16px; }
+    ol, ul { margin: 0; padding-left: 18px; }
+    li { margin: 3px 0; }
+    .retry { color: #9a3412; font-weight: 600; }
+    .error { color: #9a3412; }
+    form { display: flex; gap: 8px; margin-top: 8px; }
+    #chat-log { min-height: 80px; }
+    @media (max-width: 800px) { main { grid-template-columns: 1fr; } }
+  </style>
+</head>
+<body>
+<header>
+  <strong>Điều tra</strong>
+  <input id="case-id" value="L3A_MOCK_001" aria-label="case id">
+  <button id="run" type="button">Chạy solve_case</button>
+  <span id="status"></span>
+</header>
+<main>
+  <section>
+    <h2>Timeline và tool</h2>
+    <ol id="timeline"></ol>
+    <ul id="tools"></ul>
+    <p id="output"></p>
+  </section>
+  <section>
+    <h2>Hỏi từ output đã có</h2>
+    <div id="chat-log"></div>
+    <form id="ask-form">
+      <input id="question" value="hoàn bao nhiêu?" aria-label="câu hỏi">
+      <button type="submit">Hỏi</button>
+    </form>
+  </section>
+</main>
+<script>
+const threadId = "thread-" + Math.random().toString(36).slice(2);
+let runSerial = 0;
+const state = { status: "idle", timeline: [], output: null };
+
+function apply(delta) {
+  (delta || []).forEach((op) => {
+    if (op.op === "add" && op.path === "/timeline/-") state.timeline.push(op.value);
+    else if (op.op === "replace") state[op.path.slice(1)] = op.value;
+  });
+}
+
+function add(listId, text, className) {
+  const item = document.createElement("li");
+  item.textContent = text;
+  if (className) item.className = className;
+  document.getElementById(listId).appendChild(item);
+}
+
+function paint() {
+  const timeline = document.getElementById("timeline");
+  timeline.textContent = "";
+  state.timeline.forEach((event) => {
+    add("timeline", (event.actor || "") + " · " + (event.event_type || "")
+      + (event.decision_code ? " · " + event.decision_code : ""));
+  });
+  const output = document.getElementById("output");
+  if (state.output && state.output.assessment) {
+    const money = state.output.financial_resolution || {};
+    output.textContent = state.output.case_id + " · " + state.output.assessment.primary_issue
+      + " · hoàn " + (money.recommended_refund_brl ?? 0) + " BRL";
+  }
+  document.getElementById("status").textContent = state.status || "";
+}
+
+function onEvent(event) {
+  if (event.type === "STATE_SNAPSHOT") {
+    const snap = event.snapshot || {};
+    state.status = snap.status;
+    state.timeline = snap.timeline || [];
+    state.output = snap.output;
+    paint();
+  } else if (event.type === "STATE_DELTA") {
+    apply(event.delta);
+    paint();
+  } else if (event.type === "TOOL_CALL_ARGS") {
+    let args = {};
+    try { args = JSON.parse(event.delta || "{}"); } catch (error) { args = {}; }
+    const retry = Number(args.attempt) > 1;
+    add("tools", (args.tool || "tool") + " lần " + (args.attempt || 1)
+      + (retry ? " · retry" : ""), retry ? "retry" : "");
+  } else if (event.type === "TEXT_MESSAGE_CONTENT") {
+    const line = document.createElement("p");
+    line.textContent = event.delta || "";
+    document.getElementById("chat-log").appendChild(line);
+  } else if (event.type === "RUN_ERROR") {
+    state.status = "error";
+    const line = document.createElement("p");
+    line.className = "error";
+    line.textContent = event.message || "RUN_ERROR";
+    document.getElementById("chat-log").appendChild(line);
+    paint();
+  } else if (event.type === "RUN_FINISHED") {
+    if (state.status === "running") state.status = "done";
+    paint();
+  }
+}
+
+async function stream(payload) {
+  const response = await fetch("/agent", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify(payload)
+  });
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = "";
+  while (true) {
+    const chunk = await reader.read();
+    if (chunk.done) break;
+    buffer += decoder.decode(chunk.value, { stream: true });
+    let split = buffer.indexOf("\n\n");
+    while (split >= 0) {
+      const block = buffer.slice(0, split);
+      buffer = buffer.slice(split + 2);
+      const line = block.split("\n").find((item) => item.startsWith("data: "));
+      if (line) onEvent(JSON.parse(line.slice(6)));
+      split = buffer.indexOf("\n\n");
+    }
+  }
+}
+
+document.getElementById("run").addEventListener("click", () => {
+  document.getElementById("tools").textContent = "";
+  const caseId = document.getElementById("case-id").value.trim();
+  stream({
+    threadId: threadId,
+    runId: "run-" + (++runSerial),
+    messages: [{ id: "user-" + runSerial, role: "user", content: caseId }],
+    tools: [],
+    context: [],
+    forwardedProps: { action: "investigate", caseId: caseId }
+  });
+});
+
+document.getElementById("ask-form").addEventListener("submit", (event) => {
+  event.preventDefault();
+  const question = document.getElementById("question").value.trim();
+  const line = document.createElement("p");
+  line.textContent = "Bạn: " + question;
+  document.getElementById("chat-log").appendChild(line);
+  stream({
+    threadId: threadId,
+    runId: "run-" + (++runSerial),
+    messages: [{ id: "user-" + runSerial, role: "user", content: question }],
+    tools: [],
+    context: [],
+    forwardedProps: { action: "ask" }
+  });
+});
+</script>
+</body>
+</html>

@@ -92,4 +92,11 @@ Cursor, model Grok, được dùng để viết `solve_case`, điền `ARCHITECT
 
 ## 6. Bonus (nếu làm)
 
-Không làm bài bonus.
+Đã làm cả hai bài trong `advanced/`. Cách chạy: `advanced/README.md`.
+
+- MCP Apps: `python -m advanced.case_review.demo` (http://127.0.0.1:8010). Test `pytest advanced/tests/test_case_review.py`.
+- AG-UI: mock-server `--fault-rate 0.05 --port 8002`, rồi `python -m advanced.agui.demo` (http://127.0.0.1:8011). Test `pytest advanced/tests/test_agui.py`.
+
+![Duyệt case](bonus/case-review.png)
+
+![Timeline và chat](bonus/agui.png)
